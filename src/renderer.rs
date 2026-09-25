@@ -108,6 +108,11 @@ impl Renderer {
                 queue!(stdout, cursor::MoveTo(0, row as u16))?;
                 for col in 0..fb.width {
                     let cell = &fb.cells[row][col];
+                    // Continuation columns are displayed as part of the
+                    // preceding wide cell; emitting them would double-print.
+                    if cell.width == 0 {
+                        continue;
+                    }
                     self.emit_cell(
                         &mut stdout,
                         cell,
@@ -125,24 +130,37 @@ impl Renderer {
             self.prev_cells = fb.cells.clone();
             self.force_redraw = false;
         } else {
-            // Differential rendering: only update dirty cells
+            // Differential rendering: only update dirty cells.
+            // Wide cells are compared and redrawn as (head, continuation)
+            // pairs, and we always issue an absolute MoveTo before writing:
+            // a wide glyph advances the physical cursor by 2 columns, so
+            // relative cursor tracking would silently drift off-grid.
             let mut last_fg = Color::Default;
             let mut last_bg = Color::Default;
             let mut last_attrs = Attributes::default();
-            let mut last_row: Option<usize> = None;
-            let mut last_col: usize = 0;
+            let mut any_update = false;
 
             for row in 0..fb.height.min(self.prev_cells.len()) {
                 for col in 0..fb.width.min(self.prev_cells[row].len()) {
                     let cell = &fb.cells[row][col];
+                    if cell.width == 0 {
+                        continue; // part of the preceding wide cell
+                    }
                     let prev = &self.prev_cells[row][col];
 
-                    if cell != prev {
-                        // Move cursor if not at expected position
-                        let need_move = last_row != Some(row) || last_col != col;
-                        if need_move {
-                            queue!(stdout, cursor::MoveTo(col as u16, row as u16))?;
-                        }
+                    // Compare the full wide pair (head + continuation).
+                    let (cont, prev_cont) = if cell.width == 2 && col + 1 < fb.width {
+                        (
+                            Some(fb.cells[row][col + 1].clone()),
+                            Some(self.prev_cells[row][col + 1].clone()),
+                        )
+                    } else {
+                        (None, None)
+                    };
+
+                    let changed = cell != prev || cont != prev_cont;
+                    if changed {
+                        queue!(stdout, cursor::MoveTo(col as u16, row as u16))?;
 
                         self.emit_cell(
                             &mut stdout,
@@ -152,17 +170,19 @@ impl Renderer {
                             &mut last_attrs,
                         )?;
 
-                        last_row = Some(row);
-                        last_col = col + 1;
+                        any_update = true;
 
-                        // Update prev state for this cell
+                        // Sync both halves of our shadow state.
                         self.prev_cells[row][col] = cell.clone();
+                        if let Some(c) = cont {
+                            self.prev_cells[row][col + 1] = c;
+                        }
                     }
                 }
             }
 
             // Reset attributes after differential update
-            if last_row.is_some() {
+            if any_update {
                 queue!(stdout, style::ResetColor, SetAttribute(Attribute::Reset))?;
             }
         }

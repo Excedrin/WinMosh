@@ -38,6 +38,9 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub attrs: Attributes,
+    /// Display width of this cell: 2 = wide (double-width) head cell,
+    /// 1 = normal, 0 = continuation column of the preceding wide cell.
+    pub width: u8,
     /// Whether this cell has been modified since last diff.
     pub dirty: bool,
 }
@@ -49,6 +52,7 @@ impl Default for Cell {
             fg: Color::Default,
             bg: Color::Default,
             attrs: Attributes::default(),
+            width: 1,
             dirty: true,
         }
     }
@@ -182,31 +186,78 @@ impl Framebuffer {
     }
 
     /// Write a character at the current cursor position and advance.
+    /// Wide (double-width) characters occupy two cells: the head cell holds
+    /// the character with width=2 and the following cell is a continuation
+    /// (width=0) so that the physical terminal's 2-column advance stays in
+    /// sync with our cursor bookkeeping.
     fn put_char(&mut self, c: char) {
+        use unicode_width::UnicodeWidthChar;
+        // Zero-width (combining) chars are stored as single-width cells to
+        // keep cursor accounting simple; mosh hosts send precomposed text.
+        let w = c.width().unwrap_or(1).max(1) as u8;
+
         if self.wrap_pending && self.auto_wrap {
             self.cursor_col = 0;
             self.move_rows_autoscroll(1);
             self.wrap_pending = false;
         }
 
+        // A wide char needs two columns; wrap if it would straddle the edge.
+        if w == 2 && self.cursor_col + 1 >= self.width && self.auto_wrap {
+            self.wrap_pending = true;
+            return self.put_char(c);
+        }
+
         if self.insert_mode && self.cursor_row < self.height && self.cursor_col < self.width {
-            self.insert_chars(1);
+            self.insert_chars(w as usize);
         }
 
         if self.cursor_row < self.height && self.cursor_col < self.width {
+            // If we're overwriting half of an existing wide char, clear its
+            // other half so we don't leave an orphaned head/continuation.
+            let existing = self.cells[self.cursor_row][self.cursor_col].width;
+            if existing == 2 {
+                // Overwriting a wide head: blank its continuation.
+                if self.cursor_col + 1 < self.width {
+                    self.cells[self.cursor_row][self.cursor_col + 1] = Cell {
+                        bg: self.current_bg,
+                        dirty: true,
+                        ..Cell::default()
+                    };
+                }
+            } else if existing == 0 && self.cursor_col > 0 {
+                // Overwriting a continuation: blank the head to its left.
+                self.cells[self.cursor_row][self.cursor_col - 1] = Cell {
+                    bg: self.current_bg,
+                    dirty: true,
+                    ..Cell::default()
+                };
+            }
+
             self.cells[self.cursor_row][self.cursor_col] = Cell {
                 character: c,
                 fg: self.current_fg,
                 bg: self.current_bg,
                 attrs: self.current_attrs,
+                width: w,
                 dirty: true,
             };
+            if w == 2 {
+                self.cells[self.cursor_row][self.cursor_col + 1] = Cell {
+                    character: ' ',
+                    fg: self.current_fg,
+                    bg: self.current_bg,
+                    attrs: self.current_attrs,
+                    width: 0,
+                    dirty: true,
+                };
+            }
         }
 
-        if self.cursor_col + 1 >= self.width {
+        if self.cursor_col + w as usize >= self.width {
             self.wrap_pending = true;
         } else {
-            self.move_col(1, true, true);
+            self.move_col(w as isize, true, true);
         }
     }
 
