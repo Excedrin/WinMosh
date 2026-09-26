@@ -20,7 +20,11 @@ mod userstream;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use prediction::PredictionMode;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -203,6 +207,7 @@ async fn run_session(
 
     // Initialize prediction engine
     let mut predictor = prediction::PredictionEngine::new(predict_mode, width, height);
+    let mut mouse_capture_enabled = false;
 
     // Mosh: MOSH_PREDICTION_OVERWRITE=yes selects overwrite predictions.
     if std::env::var("MOSH_PREDICTION_OVERWRITE").as_deref() == Ok("yes") {
@@ -233,6 +238,15 @@ async fn run_session(
         if transport.take_remote_state_changed() {
             latest_remote_fb = transport.latest_remote_framebuffer().clone();
             notification.clear();
+        }
+        let want_mouse_capture = latest_remote_fb.mouse_tracking_mode != 0;
+        if want_mouse_capture != mouse_capture_enabled {
+            if want_mouse_capture {
+                execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+            } else {
+                execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+            }
+            mouse_capture_enabled = want_mouse_capture;
         }
         predictor.set_local_frame_acked(transport.acked_state_num());
         predictor.set_send_interval(transport.send_interval_ms());
@@ -364,6 +378,18 @@ async fn run_session(
                     if !data.is_empty() {
                         transport.push_user_input(&data);
                         predictor.new_user_input_batch(&data, &local_framebuffer);
+                    }
+                }
+                Event::Mouse(mouse_event) => {
+                    if transport.shutdown_in_progress() {
+                        continue;
+                    }
+                    if command_pending {
+                        command_pending = false;
+                        notification.set_message("mosh: command canceled");
+                    }
+                    if let Some(data) = encode_mouse_event(&mouse_event, &latest_remote_fb) {
+                        transport.push_user_input(&data);
                     }
                 }
                 Event::Resize(new_w, new_h) => {
@@ -510,6 +536,62 @@ fn handle_key_event(event: &KeyEvent) -> Option<Vec<u8>> {
     }
 
     Some(out)
+}
+
+/// Encode a locally captured mouse event according to the remote application's DECSET modes.
+fn encode_mouse_event(
+    event: &MouseEvent,
+    fb: &terminal::Framebuffer,
+) -> Option<Vec<u8>> {
+    let mode = fb.mouse_tracking_mode;
+    if mode == 0 {
+        return None;
+    }
+
+    let (button, release, motion) = match event.kind {
+        MouseEventKind::Down(button) => (mouse_button_code(button)?, false, false),
+        MouseEventKind::Up(button) => {
+            if mode == 9 { return None; }
+            (mouse_button_code(button)?, true, false)
+        }
+        MouseEventKind::Drag(button) => {
+            if mode != 1002 && mode != 1003 { return None; }
+            (mouse_button_code(button)?, false, true)
+        }
+        MouseEventKind::Moved => {
+            if mode != 1003 { return None; }
+            (3, false, true)
+        }
+        MouseEventKind::ScrollUp => (64, false, false),
+        MouseEventKind::ScrollDown => (65, false, false),
+        MouseEventKind::ScrollLeft => (66, false, false),
+        MouseEventKind::ScrollRight => (67, false, false),
+    };
+    let mut code = button;
+    if motion { code |= 32; }
+    if event.modifiers.contains(KeyModifiers::SHIFT) { code |= 4; }
+    if event.modifiers.contains(KeyModifiers::ALT) { code |= 8; }
+    if event.modifiers.contains(KeyModifiers::CONTROL) { code |= 16; }
+
+    let x = event.column as u32 + 1;
+    let y = event.row as u32 + 1;
+    if fb.mouse_sgr_mode {
+        let suffix = if release { 'm' } else { 'M' };
+        Some(format!("\x1b[<{code};{x};{y}{suffix}").into_bytes())
+    } else {
+        // Legacy X10 encoding stores button and 1-based coordinates in single bytes.
+        if x > 223 || y > 223 { return None; }
+        if release { code = (code & !3) | 3; }
+        Some(vec![0x1b, b'[', b'M', (code + 32) as u8, (x + 32) as u8, (y + 32) as u8])
+    }
+}
+
+fn mouse_button_code(button: MouseButton) -> Option<u32> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+    }
 }
 
 fn is_command_key(event: &KeyEvent) -> bool {

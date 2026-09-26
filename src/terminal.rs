@@ -100,6 +100,10 @@ pub struct Framebuffer {
     auto_wrap: bool,
     /// Insert mode (IRM).
     insert_mode: bool,
+    /// DEC mouse tracking mode requested by the remote application (9, 1000, 1002, or 1003).
+    pub mouse_tracking_mode: u16,
+    /// SGR mouse coordinates (DECSET 1006).
+    pub mouse_sgr_mode: bool,
     /// Whether cursor is in the "pending wrap" state.
     wrap_pending: bool,
     /// Tab stops.
@@ -135,6 +139,8 @@ impl Framebuffer {
             origin_mode: false,
             auto_wrap: true,
             insert_mode: false,
+            mouse_tracking_mode: 0,
+            mouse_sgr_mode: false,
             wrap_pending: false,
             tab_stops,
             title: String::new(),
@@ -902,6 +908,8 @@ impl<'a> vte::Perform for VtPerformer<'a> {
                 for &p in &params_vec {
                     match p {
                         1 => {} // Application cursor keys mode (frontend concern)
+                        9 | 1000 | 1002 | 1003 => self.fb.mouse_tracking_mode = p,
+                        1006 => self.fb.mouse_sgr_mode = true,
                         3 => self.fb.erase_all(), // 80/132 mode toggle clears screen
                         25 => self.fb.cursor_visible = true,   // Show cursor
                         1049 => {
@@ -926,6 +934,12 @@ impl<'a> vte::Perform for VtPerformer<'a> {
                 for &p in &params_vec {
                     match p {
                         1 => {} // Application cursor keys mode (frontend concern)
+                        9 | 1000 | 1002 | 1003 => {
+                            if self.fb.mouse_tracking_mode == p {
+                                self.fb.mouse_tracking_mode = 0;
+                            }
+                        }
+                        1006 => self.fb.mouse_sgr_mode = false,
                         3 => self.fb.erase_all(), // 80/132 mode toggle clears screen
                         25 => self.fb.cursor_visible = false,  // Hide cursor
                         1049 => {

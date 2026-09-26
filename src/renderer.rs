@@ -7,7 +7,7 @@
 use crate::terminal::{Attributes, Cell, Color, Framebuffer};
 use crossterm::{
     cursor,
-    event::{DisableBracketedPaste, EnableBracketedPaste},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste},
     execute, queue,
     style::{self, Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{self, ClearType},
@@ -290,6 +290,7 @@ impl Renderer {
             style::ResetColor,
             cursor::Show,
             DisableBracketedPaste,
+            DisableMouseCapture,
             terminal::LeaveAlternateScreen,
         )?;
         terminal::disable_raw_mode()?;
