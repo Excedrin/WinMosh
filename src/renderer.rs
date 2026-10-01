@@ -4,7 +4,7 @@
 //! to update the physical display. Uses differential rendering to only
 //! update cells that have changed.
 
-use crate::terminal::{Attributes, Cell, Color, Framebuffer};
+use crate::terminal::{Attributes, Cell, Color, Framebuffer, Hyperlink};
 use crossterm::{
     cursor,
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste},
@@ -13,6 +13,7 @@ use crossterm::{
     terminal::{self, ClearType},
 };
 use std::io::{self, Write};
+use std::sync::Arc;
 
 /// Convert our Color type to crossterm's Color type.
 fn to_crossterm_color(color: Color) -> style::Color {
@@ -47,6 +48,10 @@ pub struct Renderer {
     prev_cells: Vec<Vec<Cell>>,
     prev_cursor: (usize, usize),
     prev_cursor_visible: bool,
+    prev_clipboard_sequence: u64,
+    prev_title_initialized: bool,
+    prev_icon_title: String,
+    prev_title: String,
     /// Dimensions.
     width: usize,
     height: usize,
@@ -61,6 +66,10 @@ impl Renderer {
             prev_cells: vec![vec![Cell::default(); width]; height],
             prev_cursor: (0, 0),
             prev_cursor_visible: true,
+            prev_clipboard_sequence: 0,
+            prev_title_initialized: false,
+            prev_icon_title: String::new(),
+            prev_title: String::new(),
             width,
             height,
             force_redraw: true,
@@ -83,6 +92,7 @@ impl Renderer {
     /// Render the framebuffer to the terminal, only updating changed cells.
     pub fn render(&mut self, fb: &Framebuffer) -> io::Result<()> {
         let mut stdout = io::stdout();
+        let mut current_hyperlink = None;
 
         // Hide cursor during rendering to avoid flicker
         queue!(stdout, cursor::Hide)?;
@@ -113,6 +123,7 @@ impl Renderer {
                     if cell.width == 0 {
                         continue;
                     }
+                    emit_hyperlink(&mut stdout, &mut current_hyperlink, cell.hyperlink.as_ref())?;
                     self.emit_cell(
                         &mut stdout,
                         cell,
@@ -161,6 +172,11 @@ impl Renderer {
                     let changed = cell != prev || cont != prev_cont;
                     if changed {
                         queue!(stdout, cursor::MoveTo(col as u16, row as u16))?;
+                        emit_hyperlink(
+                            &mut stdout,
+                            &mut current_hyperlink,
+                            cell.hyperlink.as_ref(),
+                        )?;
 
                         self.emit_cell(
                             &mut stdout,
@@ -195,6 +211,40 @@ impl Renderer {
 
         if fb.cursor_visible {
             queue!(stdout, cursor::Show)?;
+        }
+
+        // Close any link before the next frame or unrelated terminal output.
+        emit_hyperlink(&mut stdout, &mut current_hyperlink, None)?;
+
+        if fb.title_initialized
+            && (!self.prev_title_initialized
+                || fb.icon_title != self.prev_icon_title
+                || fb.title != self.prev_title)
+        {
+            let initial = !self.prev_title_initialized;
+            let icon_changed = initial || fb.icon_title != self.prev_icon_title;
+            let title_changed = initial || fb.title != self.prev_title;
+            if fb.icon_title == fb.title && (icon_changed || title_changed) {
+                write!(stdout, "\x1b]0;{}\x07", fb.title)?;
+            } else {
+                if icon_changed {
+                    write!(stdout, "\x1b]1;{}\x07", fb.icon_title)?;
+                }
+                if title_changed {
+                    write!(stdout, "\x1b]2;{}\x07", fb.title)?;
+                }
+            }
+            self.prev_title_initialized = true;
+            self.prev_icon_title.clone_from(&fb.icon_title);
+            self.prev_title.clone_from(&fb.title);
+        }
+
+        // Mosh models OSC 52 as terminal state. Relay each new request to the
+        // attached terminal so its own clipboard policy (for example WezTerm's)
+        // can handle the copy.
+        if fb.clipboard_sequence != self.prev_clipboard_sequence {
+            write!(stdout, "\x1b]52;c;{}\x07", fb.clipboard)?;
+            self.prev_clipboard_sequence = fb.clipboard_sequence;
         }
 
         self.prev_cursor = (cursor_row, cursor_col);
@@ -296,6 +346,22 @@ impl Renderer {
         terminal::disable_raw_mode()?;
         Ok(())
     }
+}
+
+fn emit_hyperlink(
+    stdout: &mut io::Stdout,
+    current: &mut Option<Arc<Hyperlink>>,
+    next: Option<&Arc<Hyperlink>>,
+) -> io::Result<()> {
+    if current.as_ref() == next {
+        return Ok(());
+    }
+    match next {
+        Some(link) => write!(stdout, "\x1b]8;{};{}\x1b\\", link.params, link.uri)?,
+        None => write!(stdout, "\x1b]8;;\x1b\\")?,
+    }
+    *current = next.cloned();
+    Ok(())
 }
 
 pub struct NotificationBar {

@@ -3,7 +3,9 @@
 //! Maintains the terminal display state (character grid, cursor position, colors)
 //! and processes VT escape sequences from the remote host.
 
+use base64::Engine;
 use std::fmt;
+use std::sync::Arc;
 
 /// Terminal cell attributes (SGR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,11 +40,20 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub attrs: Attributes,
+    /// Hyperlink applied to this cell by OSC 8, if any.
+    pub hyperlink: Option<Arc<Hyperlink>>,
     /// Display width of this cell: 2 = wide (double-width) head cell,
     /// 1 = normal, 0 = continuation column of the preceding wide cell.
     pub width: u8,
     /// Whether this cell has been modified since last diff.
     pub dirty: bool,
+}
+
+/// OSC 8 hyperlink parameters and URI associated with rendered cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub params: String,
+    pub uri: String,
 }
 
 impl Default for Cell {
@@ -52,6 +63,7 @@ impl Default for Cell {
             fg: Color::Default,
             bg: Color::Default,
             attrs: Attributes::default(),
+            hyperlink: None,
             width: 1,
             dirty: true,
         }
@@ -110,6 +122,16 @@ pub struct Framebuffer {
     tab_stops: Vec<bool>,
     /// Window title.
     pub title: String,
+    /// Icon or tab title set by OSC 0/1.
+    pub icon_title: String,
+    /// Whether a remote application has explicitly set terminal titles.
+    pub title_initialized: bool,
+    /// Hyperlink to apply to subsequently printed cells.
+    pub current_hyperlink: Option<Arc<Hyperlink>>,
+    /// Most recent OSC 52 clipboard payload, kept base64 encoded for the terminal.
+    pub clipboard: String,
+    /// Advances for every OSC 52 request, including repeated identical payloads.
+    pub clipboard_sequence: u64,
 }
 
 impl Framebuffer {
@@ -144,6 +166,11 @@ impl Framebuffer {
             wrap_pending: false,
             tab_stops,
             title: String::new(),
+            icon_title: String::new(),
+            title_initialized: false,
+            current_hyperlink: None,
+            clipboard: String::new(),
+            clipboard_sequence: 0,
         }
     }
 
@@ -245,6 +272,7 @@ impl Framebuffer {
                 fg: self.current_fg,
                 bg: self.current_bg,
                 attrs: self.current_attrs,
+                hyperlink: self.current_hyperlink.clone(),
                 width: w,
                 dirty: true,
             };
@@ -254,6 +282,7 @@ impl Framebuffer {
                     fg: self.current_fg,
                     bg: self.current_bg,
                     attrs: self.current_attrs,
+                    hyperlink: self.current_hyperlink.clone(),
                     width: 0,
                     dirty: true,
                 };
@@ -725,12 +754,46 @@ impl<'a> vte::Perform for VtPerformer<'a> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        // OSC sequences - handle window title (OSC 0 and OSC 2)
+        // Handle terminal titles, explicit hyperlinks, and clipboard copy.
         if params.len() >= 2 {
             match params[0] {
-                b"0" | b"2" => {
-                    if let Ok(title) = std::str::from_utf8(params[1]) {
-                        self.fb.title = title.to_string();
+                b"0" | b"1" | b"2" => {
+                    if let Some(title) = safe_osc_text(params[1], 256) {
+                        self.fb.title_initialized = true;
+                        match params[0] {
+                            b"0" => {
+                                self.fb.icon_title = title.clone();
+                                self.fb.title = title;
+                            }
+                            b"1" => self.fb.icon_title = title,
+                            b"2" => self.fb.title = title,
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                b"8" if params.len() >= 3 => {
+                    let link_params = safe_osc_text(params[1], 1024);
+                    let uri = safe_osc_text(params[2], 4096);
+                    self.fb.current_hyperlink = match (link_params, uri) {
+                        (Some(params), Some(uri)) if !uri.is_empty() => {
+                            Some(Arc::new(Hyperlink { params, uri }))
+                        }
+                        (Some(_), Some(_)) => None,
+                        _ => self.fb.current_hyperlink.clone(),
+                    };
+                }
+                b"52" if params.len() >= 3 && params[1] == b"c" => {
+                    let payload = params[2];
+                    // Only relay bounded, valid base64. This prevents an OSC payload
+                    // from injecting additional terminal control sequences.
+                    if payload.len() <= 133_336
+                        && (base64::engine::general_purpose::STANDARD.decode(payload).is_ok()
+                            || base64::engine::general_purpose::STANDARD_NO_PAD
+                                .decode(payload)
+                                .is_ok())
+                    {
+                        self.fb.clipboard = String::from_utf8_lossy(payload).into_owned();
+                        self.fb.clipboard_sequence = self.fb.clipboard_sequence.wrapping_add(1);
                     }
                 }
                 _ => {}
@@ -1032,13 +1095,33 @@ impl<'a> vte::Perform for VtPerformer<'a> {
             ([], b'c') => {
                 let w = self.fb.width;
                 let h = self.fb.height;
+                let clipboard = self.fb.clipboard.clone();
+                let clipboard_sequence = self.fb.clipboard_sequence;
+                let title = self.fb.title.clone();
+                let icon_title = self.fb.icon_title.clone();
+                let title_initialized = self.fb.title_initialized;
                 *self.fb = Framebuffer::new(w, h);
+                self.fb.clipboard = clipboard;
+                self.fb.clipboard_sequence = clipboard_sequence;
+                self.fb.title = title;
+                self.fb.icon_title = icon_title;
+                self.fb.title_initialized = title_initialized;
             }
             _ => {
                 log::trace!("Unhandled ESC: {:?} {:02x}", intermediates, byte);
             }
         }
     }
+}
+
+/// Decode OSC text while rejecting control characters that could escape the OSC
+/// and become terminal commands when the renderer forwards it.
+fn safe_osc_text(bytes: &[u8], max_chars: usize) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.chars().any(char::is_control) || text.chars().count() > max_chars {
+        return None;
+    }
+    Some(text.to_string())
 }
 
 /// Terminal: wraps the framebuffer and VT parser state.
