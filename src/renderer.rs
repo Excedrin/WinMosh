@@ -96,6 +96,9 @@ impl Renderer {
 
         // Hide cursor during rendering to avoid flicker
         queue!(stdout, cursor::Hide)?;
+        // Printing the bottom-right cell must not scroll the physical screen.
+        // Cursor moves below make wrapping unnecessary while painting a frame.
+        write!(stdout, "\x1b[?7l")?;
 
         let full_redraw = self.force_redraw || fb.width != self.width || fb.height != self.height;
 
@@ -215,6 +218,7 @@ impl Renderer {
 
         // Close any link before the next frame or unrelated terminal output.
         emit_hyperlink(&mut stdout, &mut current_hyperlink, None)?;
+        write!(stdout, "\x1b[?7h")?;
 
         if fb.title_initialized
             && (!self.prev_title_initialized
@@ -411,6 +415,8 @@ impl NotificationBar {
             } else {
                 ' '
             };
+            cell.width = 1;
+            cell.hyperlink = None;
         }
     }
 }

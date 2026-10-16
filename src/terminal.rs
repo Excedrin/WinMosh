@@ -183,6 +183,16 @@ impl Framebuffer {
             for col in 0..copy_cols {
                 new_cells[row][col] = self.cells[row][col].clone();
             }
+            // Cropping can leave a wide head without its continuation. A
+            // continuation can also be orphaned by an earlier partial edit.
+            for col in 0..new_width {
+                if (new_cells[row][col].width == 2 && col + 1 == new_width)
+                    || (new_cells[row][col].width == 0
+                        && (col == 0 || new_cells[row][col - 1].width != 2))
+                {
+                    new_cells[row][col] = Cell::default();
+                }
+            }
         }
         self.cells = new_cells;
         self.width = new_width;
@@ -223,11 +233,20 @@ impl Framebuffer {
     /// the character with width=2 and the following cell is a continuation
     /// (width=0) so that the physical terminal's 2-column advance stays in
     /// sync with our cursor bookkeeping.
-    fn put_char(&mut self, c: char) {
+    fn put_char(&mut self, mut c: char) {
         use unicode_width::UnicodeWidthChar;
         // Zero-width (combining) chars are stored as single-width cells to
         // keep cursor accounting simple; mosh hosts send precomposed text.
-        let w = c.width().unwrap_or(1).max(1) as u8;
+        let mut w = c.width().unwrap_or(1).max(1) as u8;
+
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        // A two-column glyph cannot fit in a one-column terminal.
+        if w as usize > self.width {
+            c = '\u{fffd}';
+            w = 1;
+        }
 
         if self.wrap_pending && self.auto_wrap {
             self.cursor_col = 0;
@@ -235,10 +254,26 @@ impl Framebuffer {
             self.wrap_pending = false;
         }
 
-        // A wide char needs two columns; wrap if it would straddle the edge.
-        if w == 2 && self.cursor_col + 1 >= self.width && self.auto_wrap {
-            self.wrap_pending = true;
-            return self.put_char(c);
+        // A wide char needs two columns. Fill the unused edge column before
+        // wrapping, as a terminal does when a wide glyph cannot straddle it.
+        if w == 2 && self.cursor_col + 1 >= self.width {
+            if self.auto_wrap {
+                if self.cells[self.cursor_row][self.cursor_col].width == 0 {
+                    self.cells[self.cursor_row][self.cursor_col - 1] = Cell {
+                        bg: self.current_bg,
+                        ..Cell::default()
+                    };
+                }
+                self.cells[self.cursor_row][self.cursor_col] = Cell {
+                    bg: self.current_bg,
+                    ..Cell::default()
+                };
+                self.cursor_col = 0;
+                self.move_rows_autoscroll(1);
+            } else {
+                c = '\u{fffd}';
+                w = 1;
+            }
         }
 
         if self.insert_mode && self.cursor_row < self.height && self.cursor_col < self.width {
@@ -263,6 +298,18 @@ impl Framebuffer {
                 self.cells[self.cursor_row][self.cursor_col - 1] = Cell {
                     bg: self.current_bg,
                     dirty: true,
+                    ..Cell::default()
+                };
+            }
+
+            // The new continuation may overwrite the head of another wide
+            // glyph; clear that glyph's old continuation as well.
+            if w == 2
+                && self.cells[self.cursor_row][self.cursor_col + 1].width == 2
+                && self.cursor_col + 2 < self.width
+            {
+                self.cells[self.cursor_row][self.cursor_col + 2] = Cell {
+                    bg: self.current_bg,
                     ..Cell::default()
                 };
             }
