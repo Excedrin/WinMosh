@@ -829,18 +829,56 @@ impl<'a> vte::Perform for VtPerformer<'a> {
                         _ => self.fb.current_hyperlink.clone(),
                     };
                 }
-                b"52" if params.len() >= 3 && params[1] == b"c" => {
+                b"52" if params.len() >= 3 => {
+                    let selection = params[1];
                     let payload = params[2];
+
+                    // Empty selection means the default clipboard; multi-target
+                    // selections like "pc" or "cp" also target the clipboard.
+                    if !selection.is_empty() && !selection.contains(&b'c') {
+                        log::debug!(
+                            "OSC 52 ignored: unsupported selection {:?}",
+                            String::from_utf8_lossy(selection)
+                        );
+                        return;
+                    }
+
+                    if payload == b"?" {
+                        log::debug!("OSC 52 ignored: clipboard read query (?) is not supported");
+                        return;
+                    }
+
+                    // Strip ASCII whitespace so line-wrapped base64 payloads work.
+                    let cleaned: Vec<u8> = payload
+                        .iter()
+                        .copied()
+                        .filter(|b| !b.is_ascii_whitespace())
+                        .collect();
+
                     // Only relay bounded, valid base64. This prevents an OSC payload
                     // from injecting additional terminal control sequences.
-                    if payload.len() <= 133_336
-                        && (base64::engine::general_purpose::STANDARD.decode(payload).is_ok()
-                            || base64::engine::general_purpose::STANDARD_NO_PAD
-                                .decode(payload)
-                                .is_ok())
+                    if cleaned.len() > 133_336 {
+                        log::warn!(
+                            "OSC 52 ignored: payload too large ({} bytes > 133336)",
+                            cleaned.len()
+                        );
+                        return;
+                    }
+
+                    if base64::engine::general_purpose::STANDARD
+                        .decode(&cleaned)
+                        .is_ok()
+                        || base64::engine::general_purpose::STANDARD_NO_PAD
+                            .decode(&cleaned)
+                            .is_ok()
                     {
-                        self.fb.clipboard = String::from_utf8_lossy(payload).into_owned();
+                        self.fb.clipboard = String::from_utf8_lossy(&cleaned).into_owned();
                         self.fb.clipboard_sequence = self.fb.clipboard_sequence.wrapping_add(1);
+                    } else {
+                        log::debug!(
+                            "OSC 52 ignored: invalid base64 payload ({} bytes)",
+                            cleaned.len()
+                        );
                     }
                 }
                 _ => {}
